@@ -688,6 +688,28 @@ function drawPlaces() {
 }
 
 // ---------------------------------------------------------------- radar: tessere dati (mm/h)
+// Ultimo errore del radar: se lo scaricamento si blocca (succede su alcuni iPhone) l'avviso arancione dice perche'.
+let lastErr = "", lastErrAt = 0;
+function noteErr(e) { lastErr = String((e && e.message) || e || "errore").replace(/\s+/g, " ").slice(0, 70); lastErrAt = Date.now(); }
+window.addEventListener("error", ev => noteErr(ev.message));
+window.addEventListener("unhandledrejection", ev => noteErr(ev.reason));
+// Scarica un file con un limite di tempo (20 s): una richiesta che non risponde mai non deve bloccare il film per sempre.
+async function getBlobT(url, ms = 20000) {
+  const c = new AbortController(), tm = setTimeout(() => c.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: c.signal });
+    return { status: r.status, ok: r.ok, blob: r.ok ? await r.blob() : null };
+  } catch (e) { noteErr(e && e.name === "AbortError" ? "il server non risponde" : e); throw e; }
+  finally { clearTimeout(tm); }
+}
+// Decodifica un'immagine: prima con le opzioni (dati esatti), poi senza (alcuni Safari non le accettano), poi con <img>.
+async function decodeImg(blob) {
+  try { return await createImageBitmap(blob, BMP_OPTS); } catch (e) { noteErr("decodifica: " + ((e && e.message) || e)); }
+  try { return await createImageBitmap(blob); } catch (e) { noteErr("decodifica2: " + ((e && e.message) || e)); }
+  const url = URL.createObjectURL(blob);
+  try { const img = new Image(); img.src = url; await img.decode(); return img; }
+  finally { URL.revokeObjectURL(url); }
+}
 const pad2 = n => String(n).padStart(2, "0");
 function tileUrl(t, x, y) {
   const d = new Date(t);
@@ -721,10 +743,10 @@ function dpcTile(t, x, y) {
     let last;
     for (let k = 0; k < 3; k++) {      // una rete che inciampa non deve cancellare una tessera: si riprova
       try {
-        const r = await fetch(tileUrl(t, x, y));
+        const r = await getBlobT(tileUrl(t, x, y));
         if (r.status === 403 || r.status === 404) return null;   // fuori copertura o non ancora pubblicata
         if (!r.ok) throw new Error("HTTP " + r.status);
-        const px = pixelsOf(await createImageBitmap(await r.blob(), BMP_OPTS));
+        const px = pixelsOf(await decodeImg(r.blob));
         dpcHas.add(x + "/" + y);
         const out = new Float32Array(65536);
         // il radar mette 0..100 mm/h nel canale rosso; trasparente = nessun dato
@@ -779,7 +801,7 @@ function getBlock(base, best, zl, bx, by, kind) {
     let r, last;
     for (let k = 0; k < 3; k++) {   // il server puo' dire "troppe richieste" o inciampare: si riprova con calma
       try {
-        r = await fetch(`${base}/${stamp(best)}/${zl}/b${bx}_${by}.png`);
+        r = await getBlobT(`${base}/${stamp(best)}/${zl}/b${bx}_${by}.png`);
         if (r.status === 404 || r.status === 403) return null;
         if (r.ok) break;
         last = new Error("HTTP " + r.status); r = null;
@@ -787,7 +809,7 @@ function getBlock(base, best, zl, bx, by, kind) {
       await new Promise(res => setTimeout(res, 800 * (k + 1) + Math.random() * 400));
     }
     if (!r) throw last;
-    const bmp = await createImageBitmap(await r.blob(), BMP_OPTS);
+    const bmp = await decodeImg(r.blob);
     if (!bigScratch) { bigScratch = document.createElement("canvas"); bigScratch.width = bigScratch.height = 1024; }
     const c = bigScratch.getContext("2d", { willReadFrequently: true });
     c.clearRect(0, 0, 1024, 1024); c.drawImage(bmp, 0, 0);
@@ -1203,9 +1225,17 @@ let dirty = true, frames = [], cur = 0, here = null, marker = null, trip = null;
 // Avviso di copertura: dice che cosa si sta guardando al centro della mappa (radar, stima da satellite, niente).
 let covTimer = 0, covKey = "";
 function covSoon() { clearTimeout(covTimer); covTimer = setTimeout(updateCoverage, 500); }
+// Se i dati del radar europeo pubblicati dal sito sono vecchi (oltre 45 minuti) lo si dice, invece di mostrare una mappa vuota senza spiegazioni.
+function euStaleText() {
+  if (!euFrames.length) return "";
+  const last = euFrames[euFrames.length - 1];
+  if (Date.now() - last < 45 * 60000) return "";
+  return "Radar europeo non aggiornato: ultimo dato alle " + new Date(last).toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" }) + ".";
+}
 async function updateCoverage() {
   const el = document.getElementById("cov");
-  const hide = () => { el.style.display = "none"; covKey = ""; };
+  const stale = radarOn ? euStaleText() : "";
+  const hide = () => { if (stale) { el.textContent = stale; el.style.display = "block"; } else el.style.display = "none"; covKey = ""; };
   if (!radarOn || !frames.length || view.zoom < 4.5) return hide();
   const key0 = `${frames[cur]}|${view.mx.toFixed(3)}|${view.my.toFixed(3)}|${view.zoom.toFixed(1)}`;
   if (key0 === covKey) return;
@@ -1216,6 +1246,7 @@ async function updateCoverage() {
   let msg = "";
   if (!arr || (!arr.radarPx && !arr.satPx)) msg = "Qui non ci sono dati di pioggia.";
   else if (arr.radarPx < 20000) msg = arr.satPx > 20000 ? "Qui non c'è il radar: la pioggia è una stima da satellite, meno precisa e con circa mezz'ora di ritardo." : "Qui il radar copre solo in parte la zona.";
+  if (stale) msg = stale + (msg ? " " + msg : "");
   el.textContent = msg; el.style.display = msg ? "block" : "none";
 }
 // Avviso "sto scaricando i dati del radar", vicino alla barra del film.
@@ -1223,7 +1254,8 @@ async function updateCoverage() {
 // (cosi' non lampeggia per i caricamenti brevissimi). Vale solo per il fotogramma visibile, non per il film in preparazione.
 let busyManual = "", busyAuto = false, busySince = 0, busyUntil = 0;
 function renderBusy() {
-  const msg = busyManual || (busyAuto ? "Scarico i dati del radar…" : "");
+  let msg = busyManual || (busyAuto ? "Scarico i dati del radar…" : "");
+  if (msg && !busyManual && lastErr && Date.now() - lastErrAt < 60000) msg += " (" + lastErr + ")";
   const el = document.getElementById("busy");
   el.hidden = !msg;
   if (msg) el.querySelector("span").textContent = msg;
